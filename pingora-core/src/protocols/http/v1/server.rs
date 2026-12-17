@@ -33,7 +33,7 @@ use pingora_timeout::timeout;
 use regex::bytes::Regex;
 use std::any::Any;
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::body::{BodyReader, BodyWriter};
@@ -153,6 +153,13 @@ pub struct HttpSession {
     pipelining_enabled: bool,
     /// Maximum number of fields accepted in the HTTP/1 request head.
     header_limit: HeaderLimit,
+    /// Maximum size in bytes of the HTTP/1 request head.
+    header_size_limit: usize,
+    /// How long the whole request head may take to arrive, from its first bytes, or from the
+    /// first `read_request` call when [`Self::header_read_timeout_covers_wait`] is set.
+    header_read_timeout: Option<Duration>,
+    /// Whether [`Self::header_read_timeout`] also covers the wait for the first byte.
+    header_read_timeout_covers_wait: bool,
     /// Pipelined bytes from the previous request on the same keep-alive connection,
     /// to be parsed as the start of this session's request. Consumed on the first
     /// call to [`Self::read_request`]. Set via [`Self::set_pipelined_prefix`] after
@@ -217,9 +224,47 @@ impl HttpSession {
             proxy_tasks_enabled: false,
             pipelining_enabled: false,
             header_limit: HeaderLimit::default(),
+            header_size_limit: MAX_HEADER_SIZE,
+            header_read_timeout: None,
+            header_read_timeout_covers_wait: false,
             pipelined_prefix: None,
             idle_bytes_stashed: false,
         }
+    }
+
+    /// [`Self::read_request_buf`], failing with `ReadTimedout` once `deadline` has passed.
+    async fn read_request_buf_before(
+        &mut self,
+        buf: &mut BytesMut,
+        already_read: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Option<usize>> {
+        let Some(deadline) = deadline else {
+            return self.read_request_buf(buf, already_read).await;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // `timeout` polls the read first, so a spent deadline must not reach it:
+        // a read that finds data already buffered would still succeed.
+        if !remaining.is_zero() {
+            if let Ok(read) = timeout(remaining, self.read_request_buf(buf, already_read)).await {
+                return read;
+            }
+        }
+        if already_read == 0 {
+            // A client that never started a request is closed like an expired keepalive.
+            debug!(
+                "no request within {:?}",
+                self.header_read_timeout.unwrap_or_default()
+            );
+            return Ok(None);
+        }
+        Error::e_explain(
+            ReadTimedout,
+            format!(
+                "request header not complete within {:?}",
+                self.header_read_timeout.unwrap_or_default()
+            ),
+        )
     }
 
     async fn read_request_buf(
@@ -287,7 +332,8 @@ impl HttpSession {
 
     /// Read the request header. Return `Ok(Some(n))` where the read and parsing are successful.
     /// Return `Ok(None)` when the client closed the connection without sending any data, which
-    /// is common on a reused connection.
+    /// is common on a reused connection, or when a header read timeout that covers the wait ran
+    /// out before any data arrived.
     pub async fn read_request(&mut self) -> Result<Option<usize>> {
         const MAX_ERR_BUF_LEN: usize = 2048;
 
@@ -317,14 +363,23 @@ impl HttpSession {
         let mut already_read = buf.len();
         let mut skip_next_read = already_read != 0;
         let mut detached_suffix = None;
+        // The deadline for the whole head starts with its first bytes, so the wait for a
+        // request on an idle connection stays under the keepalive and read timeouts. A new
+        // connection has no idle time, so there it can start at once.
+        let mut header_deadline = self
+            .header_read_timeout
+            .filter(|_| already_read != 0 || self.header_read_timeout_covers_wait)
+            .map(|t| Instant::now() + t);
         loop {
-            if already_read > MAX_HEADER_SIZE {
-                /* NOTE: this check only blocks second read. The first large read is allowed
-                since the buf is already allocated. The goal is to avoid slowly bloating
-                this buffer */
+            /* NOTE: this check only blocks second read. The first large read is allowed
+            since the buf is already allocated. The goal is to avoid slowly bloating
+            this buffer. A complete header from that read is checked once parsed. A pipelined
+            prefix not yet parsed is skipped: it may hold a body and later requests beyond
+            this head, so its length is not a head size. */
+            if !skip_next_read && already_read > self.header_size_limit {
                 return Error::e_explain(
                     InvalidHTTPHeader,
-                    format!("Request header larger than {MAX_HEADER_SIZE}"),
+                    format!("Request header larger than {}", self.header_size_limit),
                 );
             }
 
@@ -336,8 +391,14 @@ impl HttpSession {
             // this request and is waiting for our response).
             if skip_next_read {
                 skip_next_read = false;
-            } else if let Some(n) = self.read_request_buf(&mut buf, already_read).await? {
+            } else if let Some(n) = self
+                .read_request_buf_before(&mut buf, already_read, header_deadline)
+                .await?
+            {
                 already_read += n;
+                if header_deadline.is_none() {
+                    header_deadline = self.header_read_timeout.map(|t| Instant::now() + t);
+                }
             } else {
                 return Ok(None);
             }
@@ -348,6 +409,12 @@ impl HttpSession {
                 let parsed = parse_request(&mut storage, &buf, self.header_limit);
                 match parsed {
                     Ok(ParseStatus::Complete(s, req)) => {
+                        if s > self.header_size_limit {
+                            return Error::e_explain(
+                                InvalidHTTPHeader,
+                                format!("Request header larger than {}", self.header_size_limit),
+                            );
+                        }
                         self.raw_header = Some(BufRef(0, s));
 
                         // We have the header name and values we parsed to be just 0 copy Bytes
@@ -1050,6 +1117,31 @@ impl HttpSession {
     /// Set the maximum number of fields accepted in the request head.
     pub fn set_header_count_limit(&mut self, limit: HeaderLimit) {
         self.header_limit = limit;
+    }
+
+    /// Set the maximum size in bytes of the request head: the request line, the header fields
+    /// and the blank line that ends them. A larger request head fails `read_request` with
+    /// `InvalidHTTPHeader`. The size is measured after illegal bytes in the request target
+    /// are percent-escaped. The default is 1 MiB - 1.
+    pub fn set_header_size_limit(&mut self, limit: usize) {
+        self.header_size_limit = limit;
+    }
+
+    /// Set how long the whole request head may take to arrive, counted from its first bytes,
+    /// or from the first `read_request` call on the first request of a new connection.
+    /// A head that is not complete in time fails `read_request` with `ReadTimedout`. This
+    /// bounds a client that sends its head slowly, which the per-read keepalive and read
+    /// timeouts do not. `None`, the default, sets no deadline.
+    pub fn set_header_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.header_read_timeout = timeout;
+    }
+
+    /// Make the header read timeout count from the first `read_request` call, so it also covers
+    /// the wait for the first byte. For the first request on a new connection, which has no
+    /// keepalive idle time to leave out. If the client sends nothing in time, `read_request`
+    /// returns `Ok(None)`, as for an expired keepalive. The default is `false`.
+    pub(crate) fn set_header_read_timeout_covers_wait(&mut self, covers_wait: bool) {
+        self.header_read_timeout_covers_wait = covers_wait;
     }
 
     /// Set pipelined bytes to be parsed as the start of this session's request.
@@ -3088,6 +3180,175 @@ mod tests_stream {
 
         assert_eq!(session.req_header().headers.len(), 4096);
         assert_eq!(session.req_header().headers["x-4094"], "value-4094");
+    }
+
+    #[tokio::test]
+    async fn header_size_limit() {
+        let input = b"GET / HTTP/1.1\r\nHost: pingora.org\r\nX-Pad: 0123456789\r\n\r\n";
+
+        // the whole head within the limit
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(input.len());
+        session.read_request().await.unwrap();
+        assert_eq!(session.req_header().headers["x-pad"], "0123456789");
+
+        // one byte over, complete in a single read
+        let mock_io = Builder::new().read(&input[..]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(input.len() - 1);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+        assert!(error.to_string().contains("larger than"));
+
+        // over the limit before the head is complete: refused without another read
+        let mock_io = Builder::new().read(&input[..20]).build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(10);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+        assert!(error.to_string().contains("larger than"));
+    }
+
+    #[tokio::test]
+    async fn header_size_limit_counts_only_the_head_of_a_pipelined_prefix() {
+        let head = b"POST /b HTTP/1.1\r\nHost: pingora.org\r\nContent-Length: 64\r\n\r\n";
+        let mut prefix = BytesMut::from(&head[..]);
+        prefix.extend_from_slice(&[b'x'; 64]);
+        prefix.extend_from_slice(b"GET /c HTTP/1.1\r\nHost: pingora.org\r\n\r\n");
+
+        // the prefix is over the limit, its first head is not
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(head.len());
+        session.set_pipelined_prefix(prefix.clone());
+        session.read_request().await.unwrap().unwrap();
+        assert_eq!(session.req_header().uri.path(), "/b");
+
+        // a head in the prefix over the limit is still refused
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(head.len() - 1);
+        session.set_pipelined_prefix(prefix);
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+
+        // a partial head in the prefix over the limit is refused before the next read
+        let mock_io = Builder::new().build();
+        let mut session = HttpSession::new(Box::new(mock_io));
+        session.set_header_size_limit(10);
+        session.set_pipelined_prefix(BytesMut::from(&head[..20]));
+        let error = session.read_request().await.unwrap_err();
+        assert_eq!(error.etype(), &InvalidHTTPHeader);
+    }
+
+    #[tokio::test]
+    async fn header_read_timeout() {
+        let head = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+
+        // each read is quick, but the whole head takes longer than the deadline
+        let (mut client, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            for byte in &head[..10] {
+                if client.write_all(std::slice::from_ref(byte)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            client
+        });
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_header_read_timeout(Some(Duration::from_millis(100)));
+        // well before the 60s per-read timeout
+        let error = tokio::time::timeout(Duration::from_secs(1), session.read_request())
+            .await
+            .expect("the header deadline did not fire")
+            .unwrap_err();
+        assert_eq!(error.etype(), &ReadTimedout);
+        writer.abort();
+
+        // a head within the deadline
+        let mut builder = Builder::new();
+        builder
+            .read(&head[..10])
+            .wait(Duration::from_millis(30))
+            .read(&head[10..]);
+        let mut session = HttpSession::new(Box::new(builder.build()));
+        session.set_header_read_timeout(Some(Duration::from_secs(5)));
+        session.read_request().await.unwrap();
+        assert_eq!(session.req_header().uri, "/");
+
+        // the deadline starts with the first bytes, not with the wait for them
+        let mut builder = Builder::new();
+        builder.wait(Duration::from_millis(200)).read(&head[..]);
+        let mut session = HttpSession::new(Box::new(builder.build()));
+        session.set_header_read_timeout(Some(Duration::from_millis(100)));
+        session.read_request().await.unwrap();
+
+        // a pipelined prefix holds the first bytes, so the deadline starts at once
+        let (mut client, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = client.write_all(&head[10..]).await;
+            client
+        });
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_pipelined_prefix(BytesMut::from(&head[..10]));
+        session.set_header_read_timeout(Some(Duration::from_millis(100)));
+        let error = tokio::time::timeout(Duration::from_secs(1), session.read_request())
+            .await
+            .expect("the header deadline did not fire")
+            .unwrap_err();
+        assert_eq!(error.etype(), &ReadTimedout);
+        writer.abort();
+    }
+
+    #[tokio::test]
+    async fn header_read_timeout_covers_wait() {
+        let head = b"GET / HTTP/1.1\r\nHost: pingora.org\r\n\r\n";
+        let deadline = Duration::from_secs(1);
+
+        // a client that sends nothing is closed, well before the 60s per-read timeout
+        let (client, server) = tokio::io::duplex(1024);
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_header_read_timeout(Some(deadline));
+        session.set_header_read_timeout_covers_wait(true);
+        let start = Instant::now();
+        let read = tokio::time::timeout(Duration::from_secs(2), session.read_request())
+            .await
+            .expect("the header deadline did not fire")
+            .unwrap();
+        assert_eq!(read, None);
+        assert!(start.elapsed() >= deadline);
+        drop(client);
+
+        // the wait counts: this head would fit the deadline counted from its first bytes
+        let (mut client, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = client.write_all(&head[..10]).await;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let _ = client.write_all(&head[10..]).await;
+            client
+        });
+        let mut session = HttpSession::new(Box::new(server));
+        session.set_header_read_timeout(Some(deadline));
+        session.set_header_read_timeout_covers_wait(true);
+        let error = tokio::time::timeout(Duration::from_secs(2), session.read_request())
+            .await
+            .expect("the header deadline did not fire")
+            .unwrap_err();
+        assert_eq!(error.etype(), &ReadTimedout);
+        writer.abort();
+
+        // a prompt head is read as usual
+        let mut builder = Builder::new();
+        builder.read(&head[..]);
+        let mut session = HttpSession::new(Box::new(builder.build()));
+        session.set_header_read_timeout(Some(Duration::from_secs(5)));
+        session.set_header_read_timeout_covers_wait(true);
+        session.read_request().await.unwrap();
+        assert_eq!(session.req_header().uri, "/");
     }
 
     #[tokio::test]
